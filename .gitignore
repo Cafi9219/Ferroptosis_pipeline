@@ -1,19 +1,19 @@
-# Byte-compiled / optimized / DLL files
-__pycache__/
-*.py[cod]
-*$py.class
+# Only the files needed to reproduce the paper are tracked.
+# Everything else (downloaded data, virtual env, zips, PDFs, caches) stays local.
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/requirements.txt
+!/ferro_pipeline.py
+!/make_paper_figures.py
 
-# Virtual environments
-.venv/
-env/
-venv/
-ENV/
+!/config/
+/config/*
+!/config/config.yaml
+!/config/ferroptosis_genes.csv
+!/config/drug_panel.csv
 
-# Large raw datasets (raw downloads >100MB exceed GitHub file limit)
-data/raw/
-
-# System / IDE files
-.DS_Store
-Thumbs.db
-.vscode/
-.idea/
+!/results/
+/results/*
+!/results/csv/

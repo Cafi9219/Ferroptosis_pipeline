@@ -22,6 +22,10 @@ ONE COMMAND:   python ferro_pipeline.py --final
     --final = remove stale penalizer_grid from config.yaml (backup kept) + clear cached random controls
               + run every stage + print the key result tables. No other file is needed.
 
+Changes (figures update, results unchanged):
+  * publication figures: Type 42 fonts (no Type 3), EPS output, print-size fonts, clean labels; ROC drawn from
+    classification_predictions.csv
+
 Changes in v1.5.0:
   * new stages: poscontrol (positive controls: EMT/proliferation/stage + nested data-driven ceiling), dose (IC50/AUC regression for
     ferroptosis inducers + CRC chemotherapy, random-set controls, projection to tumours), scorecard (one-page mapping of the four outputs)
@@ -1941,16 +1945,165 @@ def drug_stage(cfg, args):
 # ----------------------------------------------------------------------------------------
 # FIGURES
 # ----------------------------------------------------------------------------------------
-plt.rcParams.update({"font.size": 9, "axes.spines.top": False, "axes.spines.right": False, "figure.dpi": 100})
+
+
+PUB_RC = {"font.size": 8, "axes.titlesize": 8, "axes.labelsize": 8, "xtick.labelsize": 7, "ytick.labelsize": 7,
+          "legend.fontsize": 7, "font.family": "DejaVu Sans", "axes.spines.top": False, "axes.spines.right": False,
+          "figure.dpi": 100, "ps.fonttype": 42, "pdf.fonttype": 42, "lines.linewidth": 1.1}
+plt.rcParams.update(PUB_RC)
+FULL_W, COL_W = 7.0, 3.4   # inches: two-column journal page, full width / single column
 
 
 def savefig(fig, name):
+    """PNG (300 dpi) + PDF + EPS. Fonts are embedded as TrueType (Type 42), not Type 3, so journal PDF checks pass."""
     D["fig"].mkdir(parents=True, exist_ok=True)
     fig.tight_layout()
-    fig.savefig(D["fig"] / f"{name}.png", dpi=300)
-    fig.savefig(D["fig"] / f"{name}.pdf")
+    fig.savefig(D["fig"] / f"{name}.png", dpi=300, bbox_inches="tight")
+    fig.savefig(D["fig"] / f"{name}.pdf", bbox_inches="tight")
+    fig.savefig(D["fig"] / f"{name}.eps", format="eps", bbox_inches="tight")
     plt.close(fig)
-    LOG.info("figure saved: %s", name)
+    LOG.info("figure saved: %s (png/pdf/eps)", name)
+
+
+def _cohort_label(c):
+    c = str(c)
+    if "(CV" in c:
+        return "TCGA-COAD (CV)"
+    if "in-sample" in c:
+        return "TCGA-COAD (in-sample)"
+    return c
+
+
+def _km_panels(groups_by_cohort, name):
+    """groups_by_cohort: list of (title, DataFrame with time, event, grp in {'low','high'})."""
+    n = len(groups_by_cohort)
+    fig, axs = plt.subplots(1, n, figsize=(FULL_W, 2.3), squeeze=False)
+    for ax, (title, d) in zip(axs[0], groups_by_cohort):
+        for grp, col in (("low", "#2a7fba"), ("high", "#d62728")):
+            g = d[d.grp == grp]
+            if len(g):
+                KaplanMeierFitter().fit(g.time, g.event, label=f"{grp.capitalize()} (n={len(g)})").plot_survival_function(
+                    ax=ax, color=col, ci_show=False, lw=1.1)
+        h, l = d[d.grp == "high"], d[d.grp == "low"]
+        p = logrank_test(h.time, l.time, h.event, l.event).p_value if len(h) > 4 and len(l) > 4 else np.nan
+        ax.set_title(f"{title}\nlog-rank p = {p:.3f}", fontsize=7.5)
+        ax.set_xlabel("Months")
+        ax.set_ylim(0, 1.02)
+        ax.legend(loc="lower left", frameon=False)
+    axs[0][0].set_ylabel("Survival probability")
+    savefig(fig, name)
+
+
+def fig_km(cfg):
+    s = read_csv_opt("prognosis_patient_scores.csv")
+    if s is None:
+        raise DataUnavailable("no scores")
+    panels = []
+    for c in dict.fromkeys(s.cohort):
+        d = s[s.cohort == c].dropna(subset=["time", "event"])
+        ep = d.endpoint.iloc[0]
+        tag = "training, in-sample" if d.split.iloc[0].startswith("training") else "external, frozen"
+        panels.append((f"{c} ({ep})\n{tag}", d.assign(grp=d.risk_group)))
+    _km_panels(panels, "fig06_kaplan_meier")
+
+
+def fig_perf(cfg):
+    m = read_csv_opt("prognosis_validation_metrics.csv")
+    if m is None:
+        raise DataUnavailable("no metrics")
+    a = m[(m.model == "molecular") & m.cindex.notna()].reset_index(drop=True)
+    fig, ax = plt.subplots(figsize=(COL_W, 2.4))
+    y = np.arange(len(a))
+    lo = (a.cindex - a.cindex_lo95).clip(lower=0).fillna(0)
+    hi = (a.cindex_hi95 - a.cindex).clip(lower=0).fillna(0)
+    ax.errorbar(a.cindex, y, xerr=[lo, hi], fmt="o", color="k", ms=4, capsize=2, lw=1)
+    ax.axvline(0.5, ls="--", c="grey", lw=0.8)
+    ax.set_yticks(y)
+    ax.set_yticklabels([f"{_cohort_label(r.cohort)}\n(n={int(r.n)}, events={int(r.events)})" for r in a.itertuples()])
+    ax.set_xlabel("C-index (95% CI)")
+    savefig(fig, "fig07_prognosis_performance")
+    b = m[m.model.isin(["clinical", "molecular", "combined"]) & m.cindex.notna() & (m.scheme != "in_sample")].copy()
+    if len(b):
+        b["cohort"] = b.cohort.map(_cohort_label)
+        pv = b.pivot_table(index="cohort", columns="model", values="cindex")
+        pv = pv[[c for c in ("clinical", "molecular", "combined") if c in pv.columns]]
+        pv.columns = [c.capitalize() for c in pv.columns]
+        fig, ax = plt.subplots(figsize=(COL_W, 2.6))
+        pv.plot(kind="bar", ax=ax, width=0.75, color=["#4c78a8", "#d62728", "#7f7f7f"][:pv.shape[1]], edgecolor="none")
+        ax.axhline(0.5, ls="--", c="grey", lw=0.8)
+        ax.set_ylabel("C-index"); ax.set_xlabel(""); ax.set_ylim(0, 0.9)
+        ax.set_xticklabels([str(i).replace(" (", "\n(") for i in pv.index], rotation=0)
+        ax.legend(frameon=False, ncol=3, loc="upper center", bbox_to_anchor=(0.5, 1.12))
+        savefig(fig, "fig08_clinical_vs_combined")
+
+
+def fig_cls(cfg):
+    p = read_csv_opt("classification_predictions.csv")
+    if p is None:
+        raise DataUnavailable("no classification predictions")
+    q = p[p.scheme == "oof_cv"]
+    names = {"ferroptosis_panel_LR": "Ferroptosis panel", "proliferation_markers_LR": "Proliferation markers"}
+    fig, ax = plt.subplots(figsize=(COL_W, 3.1))
+    for k, col in (("ferroptosis_panel_LR", "#d62728"), ("proliferation_markers_LR", "#4c78a8")):
+        g = q[q.model == k]
+        if len(g):
+            f, t, _ = roc_curve(g.y_true, g.prob)
+            ax.plot(f, t, color=col, label=f"{names[k]} (AUC {roc_auc_score(g.y_true, g.prob):.3f})")
+    ax.plot([0, 1], [0, 1], "k--", lw=0.7)
+    ax.set_xlabel("1 - specificity"); ax.set_ylabel("Sensitivity"); ax.legend(loc="lower right", frameon=False)
+    savefig(fig, "fig09_roc")
+    g = q[q.model == "ferroptosis_panel_LR"]
+    cm = confusion_matrix(g.y_true, g.pred, labels=[0, 1])
+    fig, ax = plt.subplots(figsize=(2.6, 2.4))
+    ax.imshow(cm, cmap="Blues")
+    for i in range(2):
+        for j in range(2):
+            ax.text(j, i, cm[i, j], ha="center", va="center")
+    ax.set_xticks([0, 1]); ax.set_yticks([0, 1]); ax.set_xticklabels(["pMMR", "dMMR"]); ax.set_yticklabels(["pMMR", "dMMR"])
+    ax.set_xlabel("Predicted"); ax.set_ylabel("True")
+    savefig(fig, "fig10_confusion_matrix")
+
+
+def fig_random(cfg):
+    b = read_csv_opt("random_gene_set_benchmark.csv")
+    c = read_csv_opt("signature_comparison.csv")
+    cls = read_csv_opt("classification_metrics.csv")
+    if b is None:
+        raise DataUnavailable("no random benchmark")
+    order = {"mmr_classification": 0, "prognosis": 1}
+    panels = sorted(b[b.set_label == "random"].groupby(["task", "cohort"]), key=lambda kv: (order.get(kv[0][0], 9), kv[0][1]))
+    fig, axs = plt.subplots(1, max(len(panels), 1), figsize=(FULL_W, 2.2), squeeze=False)
+    for ax, ((task, coh), g) in zip(axs[0], panels):
+        ax.hist(g.value, bins=20, color="#bbbbbb", edgecolor="#555555", lw=0.4)
+        o = None
+        if task == "prognosis" and c is not None:
+            r = c[(c.cohort == coh) & (c.signature == "ferroptosis_panel_frozen")]
+            if len(r):
+                o, pe = r.cindex.iloc[0], r.empirical_p_one_sided.iloc[0]
+        elif cls is not None:
+            r = cls[(cls.cohort == coh) & (cls.model == "ferroptosis_panel_LR") & (cls.scheme == "oof_cv_patient_level")]
+            if len(r):
+                o, pe = r.auc.iloc[0], r.empirical_p_vs_random.iloc[0]
+        if o is not None:
+            ax.axvline(o, c="#d62728", lw=1.5, label=f"Panel {o:.3f}\np_emp = {pe:.3f}")
+            ax.legend(frameon=False, loc="upper left")
+        ax.set_title(("dMMR classification" if task != "prognosis" else "Prognosis") + f"\n{coh}")
+        ax.set_xlabel("C-index" if task == "prognosis" else "AUC")
+    axs[0][0].set_ylabel("Random gene sets")
+    savefig(fig, "fig11_random_benchmark")
+
+
+def fig_subtype_km(cfg):
+    pat = read_csv_opt("ferroptosis_subtype_patients.csv")
+    coh = available_cohorts(cfg)
+    if pat is None:
+        raise DataUnavailable("no subtype table")
+    panels = []
+    for n in [n for n in coh if len(valid_surv(coh[n][1])) >= 20]:
+        v = valid_surv(coh[n][1])
+        g = pat[pat.cohort == n].set_index("sample_id").ferro_subtype.reindex(v.index)
+        panels.append((f"{n} ({v.endpoint.iloc[0]})", pd.DataFrame(dict(time=v.time, event=v.event, grp=g)).dropna()))
+    _km_panels(panels, "fig16_subtype_km")
 
 
 def fig_flow(cfg):
@@ -2027,95 +2180,6 @@ def fig_forest(cfg):
     ax.set_xlabel(f"HR per SD (95% CI), TCGA-COAD OS, n={int(u.n.iloc[0])}, events={int(u.events.iloc[0])}"); ax.legend(fontsize=7)
     ax.set_title("Univariate Cox (training cohort)")
     savefig(fig, "fig05_univariate_cox_forest")
-
-
-def fig_km(cfg):
-    s = read_csv_opt("prognosis_patient_scores.csv")
-    m = read_csv_opt("prognosis_validation_metrics.csv")
-    if s is None:
-        raise DataUnavailable("no scores")
-    cs = list(dict.fromkeys(s.cohort))
-    fig, axs = plt.subplots(1, len(cs), figsize=(4.2 * len(cs), 4), squeeze=False)
-    for ax, c in zip(axs[0], cs):
-        d = s[s.cohort == c].dropna(subset=["time", "event"])
-        for grp, col in (("low", "#2a7fba"), ("high", "#d62728")):
-            g = d[d.risk_group == grp]
-            if len(g):
-                KaplanMeierFitter().fit(g.time, g.event, label=f"{grp} (n={len(g)})").plot_survival_function(ax=ax, color=col, ci_show=False)
-        h, l = d[d.risk_group == "high"], d[d.risk_group == "low"]
-        p = logrank_test(h.time, l.time, h.event, l.event).p_value if len(h) > 4 and len(l) > 4 else np.nan
-        ax.set_title(f"{c}\n{d.endpoint.iloc[0]}; log-rank p={p:.3g}" + ("\n(training, in-sample)" if d.split.iloc[0].startswith("training") else "\n(frozen external)"), fontsize=8)
-        ax.set_xlabel("months")
-    fig.suptitle("Kaplan-Meier: risk groups split at the frozen TCGA training median")
-    savefig(fig, "fig06_kaplan_meier")
-
-
-def fig_perf(cfg):
-    m = read_csv_opt("prognosis_validation_metrics.csv")
-    if m is None:
-        raise DataUnavailable("no metrics")
-    a = m[(m.model == "molecular") & m.cindex.notna()]
-    fig, ax = plt.subplots(figsize=(7, 4))
-    y = np.arange(len(a))
-    lo = (a.cindex - a.cindex_lo95).clip(lower=0).fillna(0)
-    hi = (a.cindex_hi95 - a.cindex).clip(lower=0).fillna(0)
-    ax.errorbar(a.cindex, y, xerr=[lo, hi], fmt="o", color="k")
-    ax.axvline(0.5, ls="--", c="grey"); ax.set_yticks(y); ax.set_yticklabels([f"{r.cohort}\n(n={int(r.n)}, ev={int(r.events)})" for r in a.itertuples()], fontsize=7)
-    ax.set_xlabel("C-index (bootstrap 95% CI; CV rows show fold range)"); ax.set_title("Prognostic model performance across cohorts")
-    savefig(fig, "fig07_prognosis_performance")
-    b = m[m.model.isin(["clinical", "molecular", "combined"]) & m.cindex.notna() & (m.scheme != "in_sample")]
-    if len(b):
-        pv = b.pivot_table(index="cohort", columns="model", values="cindex")
-        ax = pv.plot(kind="bar", figsize=(8, 4)); ax.axhline(0.5, ls="--", c="grey"); ax.set_ylabel("C-index")
-        ax.set_title("Clinical-only vs molecular-only vs clinical+molecular"); plt.xticks(rotation=15, ha="right", fontsize=7)
-        savefig(ax.figure, "fig08_clinical_vs_combined")
-
-
-def fig_cls(cfg):
-    cv = D["proc"] / "roc_curves.pkl"
-    if not cv.exists():
-        raise DataUnavailable("no classification curves")
-    curves = pd.read_pickle(cv)
-    fig, ax = plt.subplots(figsize=(4.6, 4.4))
-    for k, (f, t, a, lo, hi) in curves.items():
-        ax.plot(f, t, label=f"{k}\nAUC {a:.2f} [{lo:.2f},{hi:.2f}]")
-    ax.plot([0, 1], [0, 1], "k--", lw=0.7); ax.set_xlabel("1 - specificity"); ax.set_ylabel("sensitivity"); ax.legend(fontsize=6)
-    ax.set_title("dMMR vs pMMR ROC (out-of-fold, patient-level)")
-    savefig(fig, "fig09_roc")
-    p = read_csv_opt("classification_predictions.csv")
-    p = p[(p.model == "ferroptosis_panel_LR") & (p.scheme == "oof_cv")]
-    cm = confusion_matrix(p.y_true, p.pred, labels=[0, 1])
-    fig, ax = plt.subplots(figsize=(3.6, 3.4))
-    ax.imshow(cm, cmap="Blues")
-    for i in range(2):
-        for j in range(2):
-            ax.text(j, i, cm[i, j], ha="center", va="center")
-    ax.set_xticks([0, 1]); ax.set_yticks([0, 1]); ax.set_xticklabels(["pMMR", "dMMR"]); ax.set_yticklabels(["pMMR", "dMMR"])
-    ax.set_xlabel("predicted"); ax.set_ylabel("true"); ax.set_title(f"Confusion matrix (thr 0.5, n={len(p)})")
-    savefig(fig, "fig10_confusion_matrix")
-
-
-def fig_random(cfg):
-    b = read_csv_opt("random_gene_set_benchmark.csv")
-    c = read_csv_opt("signature_comparison.csv")
-    cls = read_csv_opt("classification_metrics.csv")
-    if b is None:
-        raise DataUnavailable("no random benchmark")
-    panels = [(k, g) for k, g in b[b.set_label == "random"].groupby(["task", "cohort"])]
-    fig, axs = plt.subplots(1, max(len(panels), 1), figsize=(3.8 * max(len(panels), 1), 3.6), squeeze=False)
-    for ax, ((task, coh), g) in zip(axs[0], panels):
-        ax.hist(g.value, bins=25, color="#bbb", edgecolor="k")
-        if task == "prognosis" and c is not None:
-            o = c[(c.cohort == coh) & (c.signature == "ferroptosis_panel_frozen")]
-            if len(o):
-                ax.axvline(o.cindex.iloc[0], c="crimson", lw=2, label=f"panel {o.cindex.iloc[0]:.3f}\nemp. p={o.empirical_p_one_sided.iloc[0]:.3f}")
-        elif cls is not None:
-            o = cls[(cls.cohort == coh) & (cls.model == "ferroptosis_panel_LR") & (cls.scheme == "oof_cv_patient_level")]
-            if len(o):
-                ax.axvline(o.auc.iloc[0], c="crimson", lw=2, label=f"panel {o.auc.iloc[0]:.3f}\nemp. p={o.empirical_p_vs_random.iloc[0]:.3f}")
-        ax.set_title(f"{task}\n{coh} (N={len(g)} controls)", fontsize=8); ax.set_xlabel("C-index" if task == "prognosis" else "AUC"); ax.legend(fontsize=7)
-    fig.suptitle("Random gene-set benchmark (identical procedure, fixed seed)")
-    savefig(fig, "fig11_random_benchmark")
 
 
 def fig_drug(cfg):
@@ -2836,28 +2900,6 @@ def fig_overview():
     savefig(fig, "fig15_pipeline_overview")
 
 
-def fig_subtype_km(cfg):
-    pat, sc = read_csv_opt("ferroptosis_subtype_patients.csv"), read_csv_opt("prognosis_patient_scores.csv")
-    coh = available_cohorts(cfg)
-    if pat is None:
-        raise DataUnavailable("no subtype table")
-    names = [n for n in coh if len(valid_surv(coh[n][1])) >= 20]
-    fig, axs = plt.subplots(1, len(names), figsize=(4.2 * len(names), 4), squeeze=False)
-    for ax, n in zip(axs[0], names):
-        v = valid_surv(coh[n][1])
-        g = pat[pat.cohort == n].set_index("sample_id").ferro_subtype.reindex(v.index)
-        for grp, col in (("low", "#2a7fba"), ("high", "#d62728")):
-            m = g == grp
-            if m.sum():
-                KaplanMeierFitter().fit(v.time[m], v.event[m], label=f"{grp} (n={int(m.sum())})").plot_survival_function(ax=ax, color=col, ci_show=False)
-        h, l = v[g == "high"], v[g == "low"]
-        p = logrank_test(h.time, l.time, h.event, l.event).p_value if len(h) > 4 and len(l) > 4 else np.nan
-        ax.set_title(f"{n} ({v.endpoint.iloc[0]})\nlog-rank p={p:.3g}", fontsize=8)
-        ax.set_xlabel("months")
-    fig.suptitle("Ferroptosis subtypes (TCGA-frozen k=2 centroids)")
-    savefig(fig, "fig16_subtype_km")
-
-
 def fig_cellline():
     m = read_csv_opt("cellline_classifier_metrics.csv")
     ca = read_csv_opt("cellline_random_auc.csv")
@@ -3337,31 +3379,52 @@ def _verdict(p, lo=0.05):
     return "beats random gene sets" if p < lo else "NOT distinguishable from random gene sets"
 
 
+_DRUG_LABEL = {"fluorouracil": "5-Fluorouracil", "irinotecan": "Irinotecan", "oxaliplatin": "Oxaliplatin", "sn38": "SN-38",
+               "gpx4crispr": "GPX4 CRISPR effect"}
+
+
+def _sig_label(s):
+    s = str(s)
+    if s.startswith("data-driven"):
+        return "Data-driven ceiling (36 genes)"
+    if s.startswith("EMT"):
+        return "EMT"
+    if s.startswith("proliferation"):
+        return "Proliferation"
+    if s.startswith("panel"):
+        return "Ferroptosis panel"
+    return s[:30]
+
+
 def fig_dose_poscontrol():
     d = read_csv_opt("dose_prediction_results.csv")
     pc = read_csv_opt("positive_control_cellline.csv")
     if d is None and pc is None:
         raise DataUnavailable("dose / positive-control stages not run")
-    fig, axs = plt.subplots(1, 2, figsize=(11, 4))
+    fig, axs = plt.subplots(1, 2, figsize=(FULL_W, 2.8))
     if d is not None and len(d):
-        d = d.sort_values("spearman_oof")
+        d = d.sort_values("spearman_oof").reset_index(drop=True)
         y = np.arange(len(d))
-        axs[0].barh(y - 0.18, d.spearman_oof, 0.36, color="crimson", label="panel (out-of-fold rho)")
-        axs[0].barh(y + 0.18, d.random_median_rho, 0.36, color="#bbb", label="random sets (median)")
+        axs[0].barh(y - 0.2, d.spearman_oof, 0.4, color="#d62728", label="Panel (out-of-fold)")
+        axs[0].barh(y + 0.2, d.random_median_rho, 0.4, color="#bbbbbb", label="Random sets (median)")
         axs[0].set_yticks(y)
-        axs[0].set_yticklabels([f"{r.drug} [{r.source}] p={r.empirical_p_vs_random_sets:.2f}" for r in d.itertuples()], fontsize=7)
-        axs[0].axvline(0, c="k", lw=0.5)
-        axs[0].set_xlabel("Spearman rho, predicted vs measured response"); axs[0].legend(fontsize=7)
-        axs[0].set_title("IC50/AUC prediction from the panel (n cell lines per drug in table)", fontsize=8)
+        axs[0].set_yticklabels([f"{_DRUG_LABEL.get(r.drug, r.drug)}\np_emp = {r.empirical_p_vs_random_sets:.3f}" for r in d.itertuples()])
+        axs[0].axvline(0, c="k", lw=0.6)
+        axs[0].set_xlabel("Spearman ρ, predicted vs measured")
+        axs[0].legend(frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.22), ncol=2)
+        axs[0].set_title("(a) Drug response")
     if pc is not None and len(pc):
-        q = pc.dropna(subset=["auc_oof"])
-        axs[1].barh(np.arange(len(q)), q.auc_oof, color=["crimson" if s.startswith("panel") else "#4c78a8" for s in q.signature])
-        axs[1].scatter(q.random_median_auc, np.arange(len(q)), c="k", marker="|", s=200, label="random-set median", zorder=3)
-        axs[1].set_yticks(np.arange(len(q)))
-        axs[1].set_yticklabels([s[:38] for s in q.signature], fontsize=7)
-        axs[1].axvline(0.5, c="k", lw=0.5, ls=":")
-        axs[1].set_xlim(0.3, 1.0); axs[1].set_xlabel("out-of-fold AUC (GPX4 dependence)"); axs[1].legend(fontsize=7)
-        axs[1].set_title("Positive controls vs ferroptosis panel", fontsize=8)
+        q = pc.dropna(subset=["auc_oof"]).reset_index(drop=True)
+        yy = np.arange(len(q))
+        axs[1].barh(yy, q.auc_oof, 0.6, color=["#d62728" if s.startswith("panel") else "#4c78a8" for s in q.signature])
+        if "random_median_auc" in q:
+            axs[1].scatter(q.random_median_auc, yy, c="k", marker="|", s=150, label="Random-set median", zorder=3)
+            axs[1].legend(frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.22))
+        axs[1].set_yticks(yy)
+        axs[1].set_yticklabels([_sig_label(s) for s in q.signature])
+        axs[1].axvline(0.5, c="k", lw=0.6, ls=":")
+        axs[1].set_xlim(0.3, 1.0); axs[1].set_xlabel("Out-of-fold AUC (GPX4 dependence)")
+        axs[1].set_title("(b) Positive controls")
     savefig(fig, "fig18_dose_and_positive_controls")
 
 
